@@ -25,8 +25,7 @@ class YSocketIOServer {
   }
 
   async destroy () {
-    this.subscriber.destroy()
-    await this.client.destroy()
+    await this.app.destroy()
   }
 }
 
