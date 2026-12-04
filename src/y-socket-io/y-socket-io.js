@@ -189,7 +189,46 @@ export class YSocketIO {
   persistentLeaderOf = new Map()
   /** @type {Map<string, Promise<boolean>>} */
   pendingLeaderAcquisitions = new Map()
+  /**
+   * Set by destroy(). Callbacks that were already running check it so they
+   * neither reschedule themselves nor use the closed Redis clients.
+   * @type {boolean}
+   * @private
+   */
   destroyed = false
+  /**
+   * Shared by concurrent destroy() calls.
+   * @type {Promise<void> | null}
+   * @private
+   */
+  destroyPromise = null
+  /**
+   * Settles once initialize() has installed or closed its clients; destroy()
+   * awaits it so it never resolves with a client still opening.
+   * @type {Promise<void> | null}
+   * @private
+   */
+  initializing = null
+  /**
+   * Redis commands that fail because destroy() closed the clients are
+   * expected, so only log failures while the server is running.
+   * @param {unknown} e
+   * @private
+   */
+  logUnlessDestroyed = (e) => {
+    if (!this.destroyed) console.error(e)
+  }
+
+  /**
+   * For handlers whose errors are unhandled rejections: keep that path while
+   * the server runs, and drop errors caused by destroy() closing the clients.
+   * @param {unknown} e
+   * @private
+   */
+  rethrowUnlessDestroyed = (e) => {
+    if (!this.destroyed) throw e
+  }
+
   /**
    * @type {string}
    * @private
@@ -222,11 +261,30 @@ export class YSocketIO {
    * @public
    */
   async initialize (store, { redisUrl, redisPrefix = 'y', getPersistWorker } = {}) {
+    if (this.destroyed) throw new Error('YSocketIO was destroyed during initialization')
     const { enableAwareness } = this.configuration
-    const [client, subscriber] = await promise.all([
+    /** @type {ReturnType<typeof promiseWithResolvers<void>>} */
+    const initialized = promiseWithResolvers()
+    this.initializing = initialized.promise
+    const [clientResult, subscriberResult] = await Promise.allSettled([
       api.createApiClient(store, { redisUrl, redisPrefix, enableAwareness }),
       createSubscriber(store, { redisUrl, redisPrefix, enableAwareness })
     ])
+    if (clientResult.status === 'rejected' || subscriberResult.status === 'rejected' || this.destroyed) {
+      // Close whichever client did open, so a failed or cancelled start
+      // leaves no connection or poll loop behind.
+      await promise.all([
+        clientResult.status === 'fulfilled' && clientResult.value.destroy(),
+        subscriberResult.status === 'fulfilled' && subscriberResult.value.destroy()
+      ])
+      initialized.resolve()
+      if (clientResult.status === 'rejected') throw clientResult.reason
+      if (subscriberResult.status === 'rejected') throw subscriberResult.reason
+      throw new Error('YSocketIO was destroyed during initialization')
+    }
+    initialized.resolve()
+    const client = clientResult.value
+    const subscriber = subscriberResult.value
     this.client = client
     this.subscriber = subscriber
     if (getPersistWorker) {
@@ -259,6 +317,10 @@ export class YSocketIO {
     })
 
     this.nsp.on('connection', async (socket) => {
+      if (this.destroyed) {
+        socket.disconnect()
+        return
+      }
       assert(this.client)
       assert(this.subscriber)
       const namespace = this.getNamespaceString(socket.nsp)
@@ -299,8 +361,13 @@ export class YSocketIO {
       ;(async () => {
         assert(this.client)
         assert(socket.user)
-        const doc = (WORKER_DISABLED && this.namespaceDocMap.get(namespace)) || (await this.client.getDoc(namespace, 'index'))
-        if (WORKER_DISABLED) this.namespaceDocMap.set(namespace, doc)
+        const cachedDoc = WORKER_DISABLED && this.namespaceDocMap.get(namespace)
+        const doc = cachedDoc || (await this.client.getDoc(namespace, 'index'))
+        if (this.destroyed) {
+          if (!cachedDoc) doc.ydoc.destroy()
+          return
+        }
+        if (WORKER_DISABLED) this.cacheDoc(namespace, doc)
 
         if (
           api.isSmallerRedisId(doc.redisLastId, socket.user.initialRedisSubId)
@@ -311,7 +378,7 @@ export class YSocketIO {
         }
         this.startSynchronization(socket, doc)
         await this.tryAcquirePersistentLeader(namespace)
-      })()
+      })().catch(this.rethrowUnlessDestroyed)
     })
 
     return { client, subscriber }
@@ -344,16 +411,27 @@ export class YSocketIO {
         /** @type {(update: Uint8Array) => void} */
         syncStep2
       ) => {
-        assert(this.client)
-        const namespace = this.getNamespaceString(socket.nsp)
-        const doc = (WORKER_DISABLED && this.namespaceDocMap.get(namespace)) || (await this.client.getDoc(namespace, 'index'))
-        if (WORKER_DISABLED) this.namespaceDocMap.set(namespace, doc)
-        assert(doc)
-        syncStep2(Y.encodeStateAsUpdate(doc.ydoc, stateVector))
+        if (this.destroyed) return
+        try {
+          assert(this.client)
+          const namespace = this.getNamespaceString(socket.nsp)
+          const cachedDoc = WORKER_DISABLED && this.namespaceDocMap.get(namespace)
+          const doc = cachedDoc || (await this.client.getDoc(namespace, 'index'))
+          if (this.destroyed) {
+            if (!cachedDoc) doc.ydoc.destroy()
+            return
+          }
+          if (WORKER_DISABLED) this.cacheDoc(namespace, doc)
+          assert(doc)
+          syncStep2(Y.encodeStateAsUpdate(doc.ydoc, stateVector))
+        } catch (e) {
+          this.rethrowUnlessDestroyed(e)
+        }
       }
     )
 
     socket.on('sync-update', (/** @type {ArrayBuffer} */ update, /** @type {() => void} */ ack) => {
+      if (this.destroyed) return
       // Retries are safe to append: Yjs updates are idempotent. Every ACK must
       // follow its own successful append, including overlapping retries.
       assert(this.client)
@@ -366,7 +444,7 @@ export class YSocketIO {
           Buffer.from(this.toRedis('sync-update', message))
         )
         .then(() => ack())
-        .catch(console.error)
+        .catch(this.logUnlessDestroyed)
     })
   }
 
@@ -386,6 +464,7 @@ export class YSocketIO {
     /** @type {unknown} */
     const prevMsg = null
     socket.on('awareness-update', (/** @type {ArrayBuffer} */ update) => {
+      if (this.destroyed) return
       if (isDeepStrictEqual(update, prevMsg)) return
       assert(this.client)
       const message = Buffer.from(update.slice(0, update.byteLength))
@@ -395,7 +474,7 @@ export class YSocketIO {
           'index',
           Buffer.from(this.toRedis('awareness-update', new Uint8Array(message)))
         )
-        .catch(console.error)
+        .catch(this.logUnlessDestroyed)
     })
   }
 
@@ -407,6 +486,7 @@ export class YSocketIO {
    */
   initSocketListeners = (socket) => {
     socket.on('disconnect', async () => {
+      if (this.destroyed) return
       assert(this.subscriber)
       if (!socket.user) return
       this.socketUserCache.delete(socket)
@@ -424,11 +504,21 @@ export class YSocketIO {
     socket.onAnyOutgoing(async (ev) => {
       if (ev !== 'reload') return
       if (!WORKER_DISABLED) return
+      if (this.destroyed) return
       const namespace = this.getNamespaceString(socket.nsp)
       logSocketIO(`reload event triggered, updating namespace doc in: ${namespace}`)
       assert(this.client)
-      const doc = await this.client.getDoc(namespace, 'index')
-      this.namespaceDocMap.set(namespace, doc)
+      let doc
+      try {
+        doc = await this.client.getDoc(namespace, 'index')
+      } catch (e) {
+        return this.rethrowUnlessDestroyed(e)
+      }
+      if (this.destroyed) {
+        doc.ydoc.destroy()
+        return
+      }
+      this.cacheDoc(namespace, doc)
     })
   }
 
@@ -444,6 +534,7 @@ export class YSocketIO {
       'sync-step-1',
       Y.encodeStateVector(doc.ydoc),
       (/** @type {Uint8Array} */ update) => {
+        if (this.destroyed) return
         assert(this.client)
         const message = Buffer.from(update.slice(0, update.byteLength))
         this.client
@@ -452,7 +543,7 @@ export class YSocketIO {
             'index',
             Buffer.from(this.toRedis('sync-step-2', message))
           )
-          .catch(console.error)
+          .catch(this.logUnlessDestroyed)
       }
     )
     if (this.configuration.enableAwareness && doc.awareness && doc.awareness.states.size > 0) {
@@ -472,6 +563,7 @@ export class YSocketIO {
    * @param {Array<Uint8Array>} messages
    */
   redisMessageSubscriber = async (stream, messages) => {
+    if (this.destroyed) return
     const namespace = this.streamNamespaceMap.get(stream)
     if (!namespace) return
     const nsp = this.namespaceMap.get(namespace)
@@ -526,7 +618,16 @@ export class YSocketIO {
     assert(this.client)
     let doc = existDoc
     if (!existDoc) {
-      const getDoc = await this.client.getDoc(namespace, 'index')
+      let getDoc
+      try {
+        getDoc = await this.client.getDoc(namespace, 'index')
+      } catch (e) {
+        return this.rethrowUnlessDestroyed(e)
+      }
+      if (this.destroyed) {
+        getDoc.ydoc.destroy()
+        return
+      }
       doc = getDoc
       changed = getDoc.changed
     }
@@ -538,6 +639,17 @@ export class YSocketIO {
       this.namespacePersistentMap.set(namespace, now)
       this.debouncedPersist(namespace, nsp.sockets.size === 0)
     }
+    this.cacheDoc(namespace, doc)
+  }
+
+  /**
+   * Destroys the doc being replaced, whose Awareness would otherwise keep its
+   * interval running after it leaves the cache.
+   * @param {string} namespace
+   * @param {RedisDoc} doc
+   * @private
+   */
+  cacheDoc (namespace, doc) {
     const previousDoc = this.namespaceDocMap.get(namespace)
     if (previousDoc !== doc) previousDoc?.ydoc.destroy()
     this.namespaceDocMap.set(namespace, doc)
@@ -568,7 +680,7 @@ export class YSocketIO {
           await operation
         } catch (e) {
           if (!(e instanceof ClientClosedError)) {
-            console.error(e)
+            this.logUnlessDestroyed(e)
           }
           if (this.namespaceDocMap.has(namespace)) this.debouncedPersist(namespace)
         } finally {
@@ -600,6 +712,7 @@ export class YSocketIO {
       } else {
         await this.client.store.persistDoc(namespace, 'index', snapshot.ydoc)
       }
+      if (this.destroyed) return
       await this.client.trimRoomStream(namespace, 'index', snapshot.redisLastId)
     } finally {
       snapshot.awareness?.destroy()
@@ -704,30 +817,46 @@ export class YSocketIO {
     })
   }
 
+  /**
+   * Closes the Redis clients, cancels pending timers and stops timer loops
+   * from rescheduling. Pending debounced persists are dropped, not flushed;
+   * flush first if this becomes part of a graceful shutdown.
+   */
   destroy () {
-    if (this.destroyed) return
+    if (this.destroyed) return this.destroyPromise
     this.destroyed = true
     this.pendingLeaderAcquisitions.clear()
     for (const timeout of this.debouncedPersistMap.values()) clearTimeout(timeout || undefined)
     this.debouncedPersistMap.clear()
     for (const timeout of this.awaitingCleanupNamespace.values()) clearTimeout(timeout)
     this.awaitingCleanupNamespace.clear()
+    if (this.persistWorkerHealthCheckTimeout) {
+      clearInterval(this.persistWorkerHealthCheckTimeout)
+    }
+    if (this.persistentHeartbeatTimeout) {
+      clearTimeout(this.persistentHeartbeatTimeout)
+    }
+    // Close the clients before running doc and worker callbacks, so a
+    // throwing callback cannot leave them open.
+    this.destroyPromise = promise.all([
+      this.initializing,
+      this.subscriber?.destroy(),
+      this.client?.destroy()
+    ]).then(() => {})
+    // A cached doc's Awareness runs an interval until the doc is destroyed.
+    for (const doc of this.namespaceDocMap.values()) {
+      try {
+        doc.ydoc.destroy()
+      } catch (e) {
+        console.error(e)
+      }
+    }
+    this.namespaceDocMap.clear()
     if (this.persistWorker) {
       this.failPersistWorker(this.persistWorker, new Error('Server destroyed'))
       this.persistWorker.terminate().catch(console.error)
     }
-    try {
-      if (this.persistWorkerHealthCheckTimeout) {
-        clearInterval(this.persistWorkerHealthCheckTimeout)
-      }
-      if (this.persistentHeartbeatTimeout) {
-        clearTimeout(this.persistentHeartbeatTimeout)
-      }
-      this.subscriber?.destroy()
-      return this.client?.destroy()
-    } catch (e) {
-      console.error(e)
-    }
+    return this.destroyPromise
   }
 
   registerPersistWorkerResolve () {
@@ -777,6 +906,7 @@ export class YSocketIO {
    * @param {boolean=} extendExisting
    */
   cleanupNamespace (namespace, stream, removeAfterWait, extendExisting = false) {
+    if (this.destroyed) return
     if (!removeAfterWait) {
       this.awaitingCleanupNamespace.delete(namespace)
       return this.cleanupNamespaceImpl(namespace, stream)
@@ -836,7 +966,7 @@ export class YSocketIO {
     const token = this.persistentLeaderOf.get(namespace)
     this.persistentLeaderOf.delete(namespace)
 
-    if (token) this.releasePersistentLeader(namespace, token).catch(console.error)
+    if (token) this.releasePersistentLeader(namespace, token).catch(this.logUnlessDestroyed)
   }
 
   /**
@@ -924,7 +1054,7 @@ export class YSocketIO {
       try {
         await this.renewPersistentLeaders()
       } catch (e) {
-        if (!(e instanceof ClientClosedError)) console.error(e)
+        if (!(e instanceof ClientClosedError)) this.logUnlessDestroyed(e)
       }
       this.registerPersistentLeaderHeartbeat()
     }, PERSIST_LEADER_HEARTBEAT_INTERVAL / 2)
@@ -933,6 +1063,7 @@ export class YSocketIO {
   async renewPersistentLeaders () {
     assert(this.client)
     for (const [namespace, token] of this.persistentLeaderOf) {
+      if (this.destroyed) return
       const isActiveHere = this.namespaceMap.has(namespace) ||
         this.namespaceDocMap.has(namespace) || this.awaitingCleanupNamespace.has(namespace)
       if (!isActiveHere) {
@@ -981,6 +1112,8 @@ export class YSocketIO {
       arguments: [previousToken, newToken, String(PERSIST_LEADER_HEARTBEAT_INTERVAL)]
     }).then(async result => {
       const token = typeof result === 'string' ? result : null
+      // After destroy the client is closed; the lease expires on its TTL.
+      if (this.destroyed) return false
       // Cleanup may have run while Redis was processing the acquisition.
       if (this.pendingLeaderAcquisitions.get(namespace) !== request) {
         if (token) await this.releasePersistentLeader(namespace, token)

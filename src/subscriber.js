@@ -1,6 +1,7 @@
 import * as api from './api.js'
 import * as map from 'lib0/map'
 import * as array from 'lib0/array'
+import * as promise from 'lib0/promise'
 
 /**
  * @typedef {function(string,Array<Uint8Array>):void} SubHandler
@@ -10,7 +11,7 @@ import * as array from 'lib0/array'
  * @param {Subscriber} subscriber
  */
 const run = async subscriber => {
-  while (true) {
+  while (!subscriber.client._destroyed) {
     try {
       const ms = await subscriber.client.getMessages(array.from(subscriber.subs.entries()).map(([stream, s]) => ({ key: stream, id: s.id })))
       for (let i = 0; i < ms.length; i++) {
@@ -25,7 +26,7 @@ const run = async subscriber => {
         sub.fs.forEach(f => f(m.stream, m.messages))
       }
     } catch (e) {
-      console.error(e)
+      if (!subscriber.client._destroyed) console.error(e)
     }
   }
 }
@@ -49,7 +50,7 @@ export class Subscriber {
      * @type {Map<string,{fs:Set<SubHandler>,id:string,nextId:string?}>}
      */
     this.subs = new Map()
-    run(this)
+    this.running = run(this)
   }
 
   /**
@@ -91,6 +92,11 @@ export class Subscriber {
 
   destroy () {
     this.subs.clear()
-    this.client.destroy()
+    this.client._destroyed = true
+    // Disconnect rather than QUIT, which would wait behind a blocking XREAD.
+    return promise.all([
+      this.client.redis.disconnect().catch(() => {}),
+      this.running
+    ]).then(() => {})
   }
 }
